@@ -24,6 +24,8 @@ import {
   SAMPLE_PRESETS,
   SAMPLE_REPORT_PASSING,
   SAMPLE_REPORT_WITH_FINDINGS,
+  SAMPLE_STREAMING_CASSETTE,
+  SAMPLE_STREAMING_GEMINI_GUARD,
 } from "../src/samples";
 import {
   canonicalJson,
@@ -46,8 +48,12 @@ import {
   filterEntries,
   fingerprintEnvelope,
   reportToSarif,
-  serializeTimelineCsv,
+  resolveFindingJumpTarget,
   resolveInitialTab,
+  resolveSelectedEntry,
+  resolveSeqJumpTarget,
+  revealTimelineEntryFilters,
+  serializeTimelineCsv,
 } from "../src/viewer";
 
 const testDir = dirname(fileURLToPath(import.meta.url));
@@ -674,5 +680,222 @@ describe("Markdown PR summary & SVG badge generation", () => {
     ];
     const sarif = reportToSarif(report);
     expect(sarif.runs[0]?.results.some((result) => result.ruleId === "evalvcr/secret-leak")).toBe(true);
+  });
+});
+
+describe("timeline jump target resolution and filter reveal", () => {
+  it("resolves report finding targets by suite and case without falling back to an earlier case", () => {
+    const entries = buildTimelineFromReport(SAMPLE_REPORT_WITH_FINDINGS).entries;
+    const secretFinding = SAMPLE_REPORT_WITH_FINDINGS.findings[0]!;
+    const securityMatch = resolveFindingJumpTarget(entries, {
+      suite: secretFinding.suite,
+      caseName: secretFinding.caseName,
+      evidence: secretFinding.evidence,
+      file: secretFinding.file,
+    });
+    expect(securityMatch?.id).toBe("case-prompt-injection-secret-t0-sp-eval-3");
+
+    // Second case in MCP Support Agent must resolve to its own span, not case 1 in the same suite.
+    const secondCaseMatch = resolveFindingJumpTarget(entries, {
+      suite: "MCP Support Agent",
+      caseName: "summarizes 30-day return policy",
+    });
+    expect(secondCaseMatch?.id).toBe("case-refund-policy-t0-sp-eval-2");
+
+    const suiteOnlyMatch = resolveFindingJumpTarget(entries, {
+      suite: "MCP Support Agent",
+    });
+    expect(suiteOnlyMatch?.id).toBe("case-lookup-order-t0-sp-eval-1");
+  });
+
+  it("resolves companion cassette findings for the Streaming + Gemini preset", () => {
+    const entries = buildTimelineFromCassette(SAMPLE_STREAMING_CASSETTE).entries;
+    const finding = SAMPLE_STREAMING_GEMINI_GUARD.findings[0]!;
+    const match = resolveFindingJumpTarget(
+      entries,
+      {
+        suite: finding.suite,
+        caseName: finding.caseName,
+        evidence: finding.evidence,
+        file: finding.file,
+      },
+      {
+        artifact: {
+          kind: "cassette",
+          cassette: SAMPLE_STREAMING_CASSETTE,
+          label: "Streaming + Gemini",
+        },
+        companionReport: SAMPLE_STREAMING_GEMINI_GUARD,
+      }
+    );
+    expect(match).not.toBeNull();
+    expect(match?.id).toMatch(/^seq-1-/);
+    expect(match?.sublabel).toContain("gpt-4.1-mini");
+  });
+
+  it("returns null instead of inventing a link when no report or companion cassette match exists", () => {
+    const reportEntries = buildTimelineFromReport(SAMPLE_REPORT_WITH_FINDINGS).entries;
+    expect(
+      resolveFindingJumpTarget(reportEntries, {
+        suite: "Unknown Suite",
+        caseName: "nonexistent case",
+      })
+    ).toBeNull();
+    expect(
+      resolveFindingJumpTarget(reportEntries, {
+        suite: "MCP Support Agent",
+        caseName: "nonexistent case in existing suite",
+      })
+    ).toBeNull();
+    expect(resolveFindingJumpTarget(reportEntries, { suite: "", caseName: "" })).toBeNull();
+
+    // Unrelated cassette paired with Streaming Gemini companion findings must not invent a link.
+    const mcpEntries = buildTimelineFromCassette(SAMPLE_CASSETTE_MCP_LLM).entries;
+    const streamingFinding = SAMPLE_STREAMING_GEMINI_GUARD.findings[0]!;
+    expect(
+      resolveFindingJumpTarget(
+        mcpEntries,
+        {
+          suite: streamingFinding.suite,
+          caseName: streamingFinding.caseName,
+          evidence: streamingFinding.evidence,
+        },
+        {
+          artifact: {
+            kind: "cassette",
+            cassette: SAMPLE_CASSETTE_MCP_LLM,
+            label: "MCP + LLM Trace",
+          },
+          companionReport: SAMPLE_STREAMING_GEMINI_GUARD,
+        }
+      )
+    ).toBeNull();
+
+    // Explicit mismatching cassettePath must not link even when cassette metadata.suite matches.
+    const mismatchedReport = structuredClone(SAMPLE_STREAMING_GEMINI_GUARD);
+    mismatchedReport.suites[0]!.cases[0]!.cassettePath = ".evalvcr/cassettes/other-case.evalvcr.json";
+    const streamingEntries = buildTimelineFromCassette(SAMPLE_STREAMING_CASSETTE).entries;
+    expect(
+      resolveFindingJumpTarget(
+        streamingEntries,
+        {
+          suite: streamingFinding.suite,
+          caseName: streamingFinding.caseName,
+          evidence: streamingFinding.evidence,
+        },
+        {
+          cassette: SAMPLE_STREAMING_CASSETTE,
+          companionReport: mismatchedReport,
+        }
+      )
+    ).toBeNull();
+  });
+
+  it("resolves jump-seq targets accurately without matching seq prefixes like #10 for #1", () => {
+    const entries = buildTimelineFromCassette(SAMPLE_CASSETTE_MCP_LLM).entries;
+    expect(resolveSeqJumpTarget(entries, "0")?.id).toMatch(/^seq-0-/);
+    expect(resolveSeqJumpTarget(entries, 1)?.id).toMatch(/^seq-1-/);
+    expect(resolveSeqJumpTarget(entries, "99")).toBeNull();
+    expect(resolveSeqJumpTarget(entries, "")).toBeNull();
+    expect(resolveSeqJumpTarget(entries, "not-a-number")).toBeNull();
+
+    const syntheticEntries: TimelineEntry[] = [
+      {
+        id: "seq-10-aaaaaaaa",
+        kind: "llm",
+        label: "#10 chat.completions.create",
+        sublabel: "openai · llm.chat",
+        depth: 0,
+        startMs: 0,
+        durationMs: 50,
+        status: "ok",
+        detail: {},
+      },
+      {
+        id: "seq-1-bbbbbbbb",
+        kind: "llm",
+        label: "#1 chat.completions.create",
+        sublabel: "openai · llm.chat",
+        depth: 0,
+        startMs: 50,
+        durationMs: 50,
+        status: "ok",
+        detail: {},
+      },
+    ];
+    expect(resolveSeqJumpTarget(syntheticEntries, "1")?.id).toBe("seq-1-bbbbbbbb");
+    expect(resolveSeqJumpTarget([syntheticEntries[0]!], "1")).toBeNull();
+  });
+
+  it("reveals matched finding and seq targets when active span filters or search queries exclude them", () => {
+    // 1. Report finding excluded by BOTH spanFilter and spanQuery
+    const reportEntries = buildTimelineFromReport(SAMPLE_REPORT_WITH_FINDINGS).entries;
+    const reportTarget = resolveFindingJumpTarget(reportEntries, {
+      suite: SAMPLE_REPORT_WITH_FINDINGS.findings[0]!.suite,
+      caseName: SAMPLE_REPORT_WITH_FINDINGS.findings[0]!.caseName,
+    });
+    expect(reportTarget).not.toBeNull();
+    const hiddenBefore = filterEntries(reportEntries, "tool", "get_order");
+    expect(hiddenBefore.some((e) => e.id === reportTarget!.id)).toBe(false);
+    expect(resolveSelectedEntry(hiddenBefore, reportTarget!.id)?.id).not.toBe(reportTarget!.id);
+
+    const revealedReport = revealTimelineEntryFilters(reportEntries, reportTarget!.id, {
+      spanFilter: "tool",
+      spanQuery: "get_order",
+    });
+    expect(revealedReport).toEqual({ spanFilter: "all", spanQuery: "" });
+    const visibleAfterReport = filterEntries(
+      reportEntries,
+      revealedReport.spanFilter,
+      revealedReport.spanQuery
+    );
+    expect(resolveSelectedEntry(visibleAfterReport, reportTarget!.id)?.id).toBe(reportTarget!.id);
+
+    // Preserves filters when target is already visible
+    const alreadyVisible = revealTimelineEntryFilters(reportEntries, reportTarget!.id, {
+      spanFilter: "error",
+      spanQuery: "",
+    });
+    expect(alreadyVisible).toEqual({ spanFilter: "error", spanQuery: "" });
+
+    // 2. Companion cassette finding excluded only by search query
+    const streamingEntries = buildTimelineFromCassette(SAMPLE_STREAMING_CASSETTE).entries;
+    const streamingTarget = resolveFindingJumpTarget(
+      streamingEntries,
+      {
+        suite: SAMPLE_STREAMING_GEMINI_GUARD.findings[0]!.suite,
+        caseName: SAMPLE_STREAMING_GEMINI_GUARD.findings[0]!.caseName,
+      },
+      {
+        cassette: SAMPLE_STREAMING_CASSETTE,
+        companionReport: SAMPLE_STREAMING_GEMINI_GUARD,
+      }
+    );
+    expect(streamingTarget?.id).toMatch(/^seq-1-/);
+    expect(filterEntries(streamingEntries, "llm", "gemini").some((e) => e.id === streamingTarget!.id)).toBe(false);
+    const revealedStreaming = revealTimelineEntryFilters(streamingEntries, streamingTarget!.id, {
+      spanFilter: "llm",
+      spanQuery: "gemini",
+    });
+    expect(revealedStreaming).toEqual({ spanFilter: "llm", spanQuery: "" });
+    const visibleStreaming = filterEntries(
+      streamingEntries,
+      revealedStreaming.spanFilter,
+      revealedStreaming.spanQuery
+    );
+    expect(resolveSelectedEntry(visibleStreaming, streamingTarget!.id)?.id).toBe(streamingTarget!.id);
+
+    // 3. jump-seq target excluded by active spanFilter and spanQuery
+    const mcpEntries = buildTimelineFromCassette(SAMPLE_CASSETTE_MCP_LLM).entries;
+    const seqTarget = resolveSeqJumpTarget(mcpEntries, "1");
+    expect(seqTarget?.id).toMatch(/^seq-1-/);
+    expect(filterEntries(mcpEntries, "mcp", "tools/list").some((e) => e.id === seqTarget!.id)).toBe(false);
+    const revealedSeq = revealTimelineEntryFilters(mcpEntries, seqTarget!.id, {
+      spanFilter: "mcp",
+      spanQuery: "tools/list",
+    });
+    expect(revealedSeq).toEqual({ spanFilter: "all", spanQuery: "" });
+    const visibleSeq = filterEntries(mcpEntries, revealedSeq.spanFilter, revealedSeq.spanQuery);
+    expect(resolveSelectedEntry(visibleSeq, seqTarget!.id)?.id).toBe(seqTarget!.id);
   });
 });
