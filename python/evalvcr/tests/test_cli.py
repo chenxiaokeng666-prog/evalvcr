@@ -327,15 +327,53 @@ class TestCLI(unittest.TestCase):
             self.assertEqual(rep_json_text, to_json_pretty(report))
             self.assertEqual(json.loads(rep_json_text)["schemaVersion"], "evalvcr.report.v1")
 
-            # Invalid output path (nested under an existing regular file) -> exit 2, no Traceback
+            # Invalid output path (nested under an existing regular file), empty --output, same-file overwrite,
+            # lone-surrogate UTF-8 error preserving existing destination, and symlink loop -> exit 2, no Traceback
             blocker = tmp_path / "regular-file"
             blocker.write_text("x", encoding="utf-8")
             bad_out = blocker / "out.txt"
-            for target in (cassette_file, report_file):
+            cas_raw = cassette_file.read_text(encoding="utf-8")
+            rep_raw = report_file.read_text(encoding="utf-8")
+            for target, original in ((cassette_file, cas_raw), (report_file, rep_raw)):
                 bad = _run_cli("inspect", str(target), "--output", str(bad_out))
                 self.assertEqual(bad.returncode, 2)
                 self.assertIn("evalvcr:", bad.stderr)
                 self.assertNotIn("Traceback", bad.stderr)
+
+                empty = _run_cli("inspect", str(target), "--output", "")
+                self.assertEqual(empty.returncode, 2)
+                self.assertIn("evalvcr:", empty.stderr)
+                self.assertNotIn("Traceback", empty.stderr)
+
+                same = _run_cli("inspect", str(target), "--output", str(target))
+                self.assertEqual(same.returncode, 2)
+                self.assertIn("evalvcr:", same.stderr)
+                self.assertNotIn("Traceback", same.stderr)
+                self.assertEqual(target.read_text(encoding="utf-8"), original)
+
+            surrogate_cassette = tmp_path / "surrogate.evalvcr.json"
+            surrogate_json = json.dumps(cassette).replace('"raw-test"', '"bad-\\ud800-name"')
+            surrogate_cassette.write_text(surrogate_json, encoding="utf-8")
+            existing_dest = tmp_path / "keep.txt"
+            existing_dest.write_text("keep-existing", encoding="utf-8")
+            surr_res = _run_cli("inspect", str(surrogate_cassette), "--output", str(existing_dest))
+            self.assertEqual(surr_res.returncode, 2)
+            self.assertIn("evalvcr:", surr_res.stderr)
+            self.assertNotIn("Traceback", surr_res.stderr)
+            self.assertEqual(existing_dest.read_text(encoding="utf-8"), "keep-existing")
+
+            loop_a = tmp_path / "loop_a"
+            loop_b = tmp_path / "loop_b"
+            try:
+                os.symlink(str(loop_b), str(loop_a))
+                os.symlink(str(loop_a), str(loop_b))
+            except OSError:
+                pass
+            else:
+                loop_res = _run_cli("inspect", str(cassette_file), "--output", str(loop_a / "out.txt"))
+                self.assertEqual(loop_res.returncode, 2)
+                self.assertIn("evalvcr:", loop_res.stderr)
+                self.assertNotIn("Traceback", loop_res.stderr)
 
 
 class TestSarifParity(unittest.TestCase):

@@ -221,8 +221,46 @@ function getStringFlag(
   return typeof v === "string" ? v : undefined;
 }
 
-function writeOutput(text: string, outputPath?: string): void {
-  if (outputPath) {
+function isSameTargetFile(sourcePath: string, outputPath: string): boolean {
+  const srcResolved = resolveReal(sourcePath);
+  const outResolved = resolveReal(outputPath);
+  const samePath =
+    process.platform === "win32"
+      ? srcResolved.toLowerCase() === outResolved.toLowerCase()
+      : srcResolved === outResolved;
+  if (samePath) {
+    return true;
+  }
+  try {
+    if (existsSync(srcResolved) && existsSync(outResolved)) {
+      const s1 = statSync(srcResolved);
+      const s2 = statSync(outResolved);
+      if (s1.ino !== 0 && s1.dev === s2.dev && s1.ino === s2.ino) {
+        return true;
+      }
+    }
+  } catch {
+    // Fall back to path comparison when stat is unavailable.
+  }
+  return false;
+}
+
+function writeOutput(
+  text: string,
+  outputPath?: string,
+  sourcePaths: readonly string[] = []
+): void {
+  if (outputPath !== undefined) {
+    if (outputPath.trim().length === 0 || outputPath.includes("\0")) {
+      throw new EvalVCRInputError(`Invalid output path: "${outputPath}"`);
+    }
+    for (const sourcePath of sourcePaths) {
+      if (isSameTargetFile(sourcePath, outputPath)) {
+        throw new EvalVCRInputError(
+          `Refusing to overwrite input file "${sourcePath}" with --output "${outputPath}".`
+        );
+      }
+    }
     const abs = resolve(outputPath);
     mkdirSync(dirname(abs), { recursive: true });
     writeFileSync(abs, text, "utf8");
@@ -486,16 +524,16 @@ function handleInspect(
       fmtRaw === "json"
         ? JSON.stringify(cassetteCheck.data, null, 2)
         : formatCassettePretty(cassetteCheck.data);
-    writeOutput(output, outputPath);
+    writeOutput(output, outputPath, [target]);
     return 0;
   }
 
   const reportCheck = validateReportV1(parsed);
   if (reportCheck.valid) {
     const output = formatReport(reportCheck.data, fmtRaw, {
-      color: outputPath ? false : undefined,
+      color: outputPath !== undefined ? false : undefined,
     });
-    writeOutput(output, outputPath);
+    writeOutput(output, outputPath, [target]);
     return 0;
   }
 

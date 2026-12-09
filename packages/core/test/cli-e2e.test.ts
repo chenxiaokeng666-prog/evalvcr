@@ -263,7 +263,8 @@ defineEval("cli-fail", {
     };
     expect(validateCassetteV1(cassetteData).valid).toBe(true);
     const cassetteFile = join(dir, "raw.evalvcr.json");
-    writeFileSync(cassetteFile, JSON.stringify(cassetteData), "utf8");
+    const cassetteRaw = JSON.stringify(cassetteData);
+    writeFileSync(cassetteFile, cassetteRaw, "utf8");
 
     const reportData = {
       schemaVersion: "evalvcr.report.v1",
@@ -303,7 +304,8 @@ defineEval("cli-fail", {
     };
     expect(validateReportV1(reportData).valid).toBe(true);
     const reportFile = join(dir, "report.json");
-    writeFileSync(reportFile, JSON.stringify(reportData), "utf8");
+    const reportRaw = JSON.stringify(reportData);
+    writeFileSync(reportFile, reportRaw, "utf8");
 
     // Cassette pretty + --output
     const cassettePrettyOut = join(dir, "out", "cassette.txt");
@@ -372,16 +374,60 @@ defineEval("cli-fail", {
       status: "passed",
     });
 
-    // Invalid output path (nested under an existing regular file) -> exit 2, no stack trace
+    // Invalid output path (nested under an existing regular file), empty --output, and same-file overwrite -> exit 2, no stack trace
     const blocker = join(dir, "regular-file");
     writeFileSync(blocker, "x", "utf8");
     const badOut = join(blocker, "out.txt");
-    for (const target of [cassetteFile, reportFile]) {
+    for (const [target, original] of [
+      [cassetteFile, cassetteRaw],
+      [reportFile, reportRaw],
+    ] as const) {
       const bad = runCliProc(["inspect", target, "--output", badOut]);
       expect(bad.status).toBe(2);
       expect(bad.stderr).toContain("evalvcr:");
       expect(bad.stderr).not.toContain("at ");
+
+      const emptyOut = runCliProc(["inspect", target, "--output", ""]);
+      expect(emptyOut.status).toBe(2);
+      expect(emptyOut.stderr).toContain("evalvcr:");
+      expect(emptyOut.stderr).not.toContain("at ");
+
+      const sameOut = runCliProc(["inspect", target, "--output", target]);
+      expect(sameOut.status).toBe(2);
+      expect(sameOut.stderr).toContain("evalvcr:");
+      expect(sameOut.stderr).not.toContain("at ");
+      expect(readFileSync(target, "utf8")).toBe(original);
     }
+  });
+
+  it("replays examples/ollama-local-rest strictly and fails on missing tool_calls or temperature drift", () => {
+    const example = "examples/ollama-local-rest";
+    const cassetteName = "ollama-local-rest--weather-tool-turn.evalvcr.json";
+    const cassetteDir = `${example}/cassettes`;
+    const baseEnv = { ...process.env, OLLAMA_BASE_URL: "http://127.0.0.1:11434", OLLAMA_TEMPERATURE: "0" };
+    const run = (dir: string) => spawnSync(process.execPath, [
+      cliPath, "run", example, "--mode", "strict", "--cassette-dir", dir, "--no-persist", "--json",
+    ], { cwd: repoRoot, encoding: "utf8", env: baseEnv });
+
+    const positive = run(cassetteDir);
+    expect(positive.status, positive.stderr).toBe(0);
+    expect(JSON.parse(positive.stdout)).toMatchObject({ status: "passed", summary: { averageScore: 1 } });
+
+    const badDir = makeTempDir();
+    const cassette = JSON.parse(readFileSync(join(repoRoot, cassetteDir, cassetteName), "utf8"));
+    cassette.interactions[0].response.body.message.tool_calls = [];
+    writeFileSync(join(badDir, cassetteName), JSON.stringify(cassette), "utf8");
+    const negative = run(badDir);
+    expect(negative.status, negative.stderr).toBe(1);
+    expect(JSON.parse(negative.stdout)).toMatchObject({
+      status: "failed", summary: { averageScore: 0.6667 }, suites: [{ threshold: 1 }],
+    });
+
+    const drift = spawnSync(process.execPath, [cliPath, "run", example, "--mode", "strict", "--cassette-dir", cassetteDir, "--no-persist"], {
+      cwd: repoRoot, encoding: "utf8", env: { ...baseEnv, OLLAMA_TEMPERATURE: "0.7" },
+    });
+    expect(drift.status).toBe(1);
+    expect(`${drift.stdout}\n${drift.stderr}`).toMatch(/CassetteDriftError|drift/i);
   });
 
   it("prints aligned version directly and via symlinked bin entry", () => {
