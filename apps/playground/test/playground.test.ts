@@ -898,4 +898,176 @@ describe("timeline jump target resolution and filter reveal", () => {
     const visibleSeq = filterEntries(mcpEntries, revealedSeq.spanFilter, revealedSeq.spanQuery);
     expect(resolveSelectedEntry(visibleSeq, seqTarget!.id)?.id).toBe(seqTarget!.id);
   });
+
+  it("enforces exact case/suite/file linkage, vcrSeq priority, custom kind, and no contradictory fallback", () => {
+    // 1. Unrelated cassette containing caseName substring in label/sublabel must return null
+    const unrelatedCassette = structuredClone(SAMPLE_CASSETTE_MCP_LLM);
+    unrelatedCassette.interactions[0]!.request.target = "https://example.invalid/streams-status";
+    const unrelatedEntries = buildTimelineFromCassette(unrelatedCassette).entries;
+    expect(
+      resolveFindingJumpTarget(
+        unrelatedEntries,
+        {
+          suite: "Streaming Gemini Guard",
+          caseName: "streams status",
+        },
+        {
+          cassette: unrelatedCassette,
+          companionReport: SAMPLE_STREAMING_GEMINI_GUARD,
+        }
+      )
+    ).toBeNull();
+
+    // 2. Exact case metadata precedence: "refund" must not jump to "refund international",
+    //    and (suite, caseName) must not cross-fallback to another suite.
+    const syntheticReportEntries: TimelineEntry[] = [
+      {
+        id: "refund-exact",
+        kind: "eval",
+        label: "refund",
+        sublabel: "Suite A / refund (trial #1)",
+        depth: 0,
+        startMs: 0,
+        durationMs: 10,
+        status: "ok",
+        detail: { caseName: "refund" },
+      },
+      {
+        id: "refund-intl",
+        kind: "eval",
+        label: "refund international",
+        sublabel: "Suite A / refund international (trial #1)",
+        depth: 0,
+        startMs: 10,
+        durationMs: 10,
+        status: "error",
+        detail: { caseName: "refund international" },
+      },
+      {
+        id: "refund-other-suite",
+        kind: "eval",
+        label: "refund",
+        sublabel: "Suite B / refund (trial #1)",
+        depth: 0,
+        startMs: 20,
+        durationMs: 10,
+        status: "error",
+        detail: { caseName: "refund" },
+      },
+    ];
+    expect(
+      resolveFindingJumpTarget(syntheticReportEntries, {
+        suite: "Suite A",
+        caseName: "refund",
+      })?.id
+    ).toBe("refund-exact");
+    expect(
+      resolveFindingJumpTarget(syntheticReportEntries, {
+        suite: "Suite C",
+        caseName: "refund",
+      })
+    ).toBeNull();
+
+    // 3. Duplicate suite/case across two files with finding.file disambiguation
+    const dupReport = structuredClone(SAMPLE_STREAMING_GEMINI_GUARD);
+    const firstSuite = structuredClone(dupReport.suites[0]!);
+    firstSuite.file = "evals/first.eval.ts";
+    firstSuite.cases[0]!.cassettePath = ".evalvcr/cassettes/other.evalvcr.json";
+    const secondSuite = structuredClone(dupReport.suites[0]!);
+    secondSuite.file = "evals/second.eval.ts";
+    dupReport.suites = [firstSuite, secondSuite];
+    const streamingEntries = buildTimelineFromCassette(SAMPLE_STREAMING_CASSETTE).entries;
+    expect(
+      resolveFindingJumpTarget(
+        streamingEntries,
+        {
+          suite: secondSuite.name,
+          caseName: secondSuite.cases[0]!.name,
+          file: "evals/second.eval.ts",
+        },
+        {
+          cassette: SAMPLE_STREAMING_CASSETTE,
+          companionReport: dupReport,
+        }
+      )?.id
+    ).toMatch(/^seq-1-/);
+
+    // 4. vcrSeq distinguishes repeated interactions with identical provider/model + custom kind
+    const repeatedCassette = structuredClone(SAMPLE_STREAMING_CASSETTE);
+    repeatedCassette.interactions.push({
+      ...structuredClone(repeatedCassette.interactions[1]!),
+      seq: 2,
+      kind: "http.fetch",
+      provider: "openai",
+      request: { target: "https://api.openai.com/v1/chat/completions", sdk: { model: "gpt-4.1-mini" } },
+      response: { status: 500, error: "upstream error", sdk: { chunks: ["a", "b", "c"] } },
+    });
+    const repeatedReport = structuredClone(SAMPLE_STREAMING_GEMINI_GUARD);
+    repeatedReport.suites[0]!.cases[0]!.trials[0]!.traces = [
+      {
+        spanId: "sp-custom-err",
+        name: "http.fetch openai",
+        kind: "custom",
+        startMs: 100,
+        durationMs: 25,
+        status: "error",
+        attributes: {
+          vcrSeq: 2,
+          provider: "openai",
+          target: "https://api.openai.com/v1/chat/completions",
+          model: "gpt-4.1-mini",
+          streamChunkCount: 3,
+        },
+      },
+    ];
+    expect(
+      resolveFindingJumpTarget(
+        buildTimelineFromCassette(repeatedCassette).entries,
+        {
+          suite: repeatedReport.suites[0]!.name,
+          caseName: repeatedReport.suites[0]!.cases[0]!.name,
+        },
+        {
+          cassette: repeatedCassette,
+          companionReport: repeatedReport,
+        }
+      )?.id
+    ).toMatch(/^seq-2-/);
+
+    // 5. Contradicting span metadata must return null instead of falling back to entries[0]
+    const onlyGemini = structuredClone(SAMPLE_STREAMING_CASSETTE);
+    onlyGemini.interactions = [structuredClone(onlyGemini.interactions[0]!)];
+    expect(
+      resolveFindingJumpTarget(
+        buildTimelineFromCassette(onlyGemini).entries,
+        {
+          suite: SAMPLE_STREAMING_GEMINI_GUARD.suites[0]!.name,
+          caseName: SAMPLE_STREAMING_GEMINI_GUARD.suites[0]!.cases[0]!.name,
+        },
+        {
+          cassette: onlyGemini,
+          companionReport: SAMPLE_STREAMING_GEMINI_GUARD,
+        }
+      )
+    ).toBeNull();
+
+    // 6. Missing/non-string suite.id, suite.file, and finding.evidence must not throw
+    const malformedSuiteReport = structuredClone(SAMPLE_STREAMING_GEMINI_GUARD) as unknown as ReportV1;
+    (malformedSuiteReport.suites[0] as unknown as Record<string, unknown>).id = 123;
+    (malformedSuiteReport.suites[0] as unknown as Record<string, unknown>).file = null;
+    expect(() =>
+      resolveFindingJumpTarget(
+        streamingEntries,
+        {
+          suite: SAMPLE_STREAMING_GEMINI_GUARD.suites[0]!.name,
+          caseName: SAMPLE_STREAMING_GEMINI_GUARD.suites[0]!.cases[0]!.name,
+          evidence: undefined,
+        },
+        {
+          cassette: SAMPLE_STREAMING_CASSETTE,
+          companionReport: malformedSuiteReport,
+        }
+      )
+    ).not.toThrow();
+  });
 });
