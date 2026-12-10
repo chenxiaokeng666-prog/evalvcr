@@ -33,6 +33,8 @@ defaults to `0`. To replay your own recording, use
 with the same settings. Changing the prompt, model, or temperature after
 recording makes strict replay fail.
 
-The example sends no API key: vLLM, llama.cpp, and LM Studio all accept
-unauthenticated local requests by default. If your server enforces an API
-key, any dummy value works for recording — strict replay never sends it.
+The example sends no `Authorization` header: vLLM, llama.cpp, and LM Studio all
+accept unauthenticated local requests by default. If your server enforces an API
+key, add a valid `Authorization: Bearer ...` header during `--mode record`
+(`evalvcr` scrubs it before writing the cassette); strict replay never sends
+network requests.
